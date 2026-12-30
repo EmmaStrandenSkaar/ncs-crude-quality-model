@@ -41,6 +41,21 @@ MODEL_JSON   = PROC_DIR / "34b_brent_model.json"
 IMPUTED_CSV  = PROC_DIR / "63_ncs_field_quality.csv"                              # Script 63 felt→kvalitet
 PROFILES_JSON = PROC_DIR / "64_field_production_profiles.json"                    # Script 64 produksjonsprofiler
 
+# ── autoPan-margin for popups ───────────────────────────────────────────────
+# Tittelkortet (x 60..460) og heatmap-legenden (nederst til høyre, 320 px) er
+# position:fixed og ligger alltid OVER popupene — z-index kan ikke fikse det,
+# se kommentaren ved title_html. Lagkontrollen (223 px, oppe til høyre) er en
+# Leaflet-kontroll og ligger også over.
+# Popupene er 387 px brede. Ved 1024 px vindusbredde er gapet mellom kortet og
+# lagkontrollen bare 331 px, så popupen får ikke plass mellom dem uansett hvor
+# autoPan flytter den. Derfor: tittelkortet skjules mens en popup er åpen (se
+# JS-snutten ved popup_overlay_fix), og autoPan holder popupen klar av
+# lagkontrollen og legenden til høyre.
+# BR-verdien må dekke den bredeste av lagkontrollen (223) og legenden
+# (320 + 14 px marg) med litt klaring.
+POPUP_AUTOPAN_TL = [20, 20]
+POPUP_AUTOPAN_BR = [340, 20]
+
 # ── DIREKTE assay-mapping (★★★ Equinor lab-assay) ──────────────────────────
 # Felt med egen publisert offisiell Equinor XLSX-assay
 DIRECT_ASSAY = {
@@ -1409,7 +1424,9 @@ def main() -> None:
             style_function=style_forward,
             highlight_function=lambda x: {"weight": 3, "color": "#D35400"},
             tooltip=folium.Tooltip(props.get("dscName", "?") + " (forward)", sticky=True),
-            popup=folium.Popup(popup_html, max_width=360),
+            popup=folium.Popup(popup_html, max_width=360,
+                               autoPanPaddingTopLeft=POPUP_AUTOPAN_TL,
+                               autoPanPaddingBottomRight=POPUP_AUTOPAN_BR),
         ).add_to(forward_layer)
     forward_layer.add_to(fmap)
     print(f"  Forward-felt lagt til: {n_forward}")
@@ -1511,7 +1528,9 @@ def main() -> None:
                 f"{props.get('dscName', '?')} (under utvikling)",
                 sticky=True,
             ),
-            popup=folium.Popup(popup_html, max_width=380),
+            popup=folium.Popup(popup_html, max_width=380,
+                               autoPanPaddingTopLeft=POPUP_AUTOPAN_TL,
+                               autoPanPaddingBottomRight=POPUP_AUTOPAN_BR),
         ).add_to(discovery_layer)
     discovery_layer.add_to(fmap)
     print(f"  Funn under utvikling lagt til: {n_disc}")
@@ -1546,7 +1565,9 @@ def main() -> None:
             style_function=lambda x, s=style: s,
             highlight_function=lambda x: {"weight": 2.5, "color": "#000"},
             tooltip=folium.Tooltip(props.get("fldName", "?"), sticky=True),
-            popup=folium.Popup(popup_html, max_width=380),
+            popup=folium.Popup(popup_html, max_width=380,
+                               autoPanPaddingTopLeft=POPUP_AUTOPAN_TL,
+                               autoPanPaddingBottomRight=POPUP_AUTOPAN_BR),
         ).add_to(fields_layer)
     fields_layer.add_to(fmap)
 
@@ -1554,8 +1575,18 @@ def main() -> None:
     folium.LayerControl(collapsed=False, position="topright").add_to(fmap)
 
     # Tittel-overlay + datakilde-legend
+    #
+    # Begge de faste boksene (tittelkortet her og heatmap-legenden under) ligger
+    # ALLTID over feltpopupene, og det kan ikke løses med z-index: Leaflet gir
+    # .leaflet-map-pane både transform og z-index 400, så den lager en egen
+    # stablekontekst. Popup-panets 700 er låst inne i nivå 400 mot resten av
+    # siden, og et kort som skal under popupen måtte derfor hatt z-index < 400
+    # — da havner det under feltpolygonene i stedet.
+    # Løsningen ligger på popup-siden: POPUP_AUTOPAN_TL under gir Leaflet en
+    # autoPan-margin som holder popupene klar av dette kortet.
     title_html = """
-    <div style='position: fixed; top: 12px; left: 60px; z-index: 9999;
+    <div id='ncs-title-card'
+         style='position: fixed; top: 12px; left: 60px; z-index: 9999;
                 background: white; padding: 10px 14px; border-radius: 5px;
                 box-shadow: 0 2px 8px rgba(0,0,0,0.18);
                 font-family: -apple-system, sans-serif; max-width: 400px;'>
@@ -1619,6 +1650,32 @@ def main() -> None:
     </div>
     """
     fmap.get_root().html.add_child(folium.Element(legend_html))
+
+    # ── Tittelkortet trer til side mens en popup er åpen ─────────────────────
+    # Popupene er 387 px brede og opptil ~770 px høye. Ved vanlige laptop-
+    # bredder er det ikke plass til dem mellom tittelkortet (x 60..460) og
+    # lagkontrollen til høyre, og siden begge ligger over popupen (z-index er
+    # ikke en farbar vei, se title_html) ville feltnavn, kildestempel og
+    # assay-etiketter blitt skjult. Kortet er ren referanseinfo, så vi skjuler
+    # det så lenge popupen står åpen og setter det tilbake etterpå.
+    # visibility (ikke display) brukes for å unngå reflow av resten av siden.
+    popup_overlay_fix = MacroElement()
+    popup_overlay_fix._template = Template(f"""
+        {{% macro script(this, kwargs) %}}
+        (function () {{
+            var card = function () {{ return document.getElementById('ncs-title-card'); }};
+            {fmap.get_name()}.on('popupopen', function () {{
+                var c = card();
+                if (c) {{ c.style.visibility = 'hidden'; }}
+            }});
+            {fmap.get_name()}.on('popupclose', function () {{
+                var c = card();
+                if (c) {{ c.style.visibility = ''; }}
+            }});
+        }})();
+        {{% endmacro %}}
+    """)
+    popup_overlay_fix.add_to(fmap)
 
     # ── Lagre ────────────────────────────────────────────────────────────────
     fmap.save(str(OUT_HTML))
